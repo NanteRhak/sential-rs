@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Cell, Paragraph, Row, Table, TableState};
 
@@ -19,6 +19,56 @@ use crate::view::Sort;
 
 /// How long an alert stays in the alerts pane after it was raised.
 const ALERT_TTL_MILLIS: u64 = 30_000;
+
+// TerminalGlass palette. Fall back to the nearest 16-colour anchor when the
+// terminal cannot show the design's RGB values.
+const SURFACE: Color = Color::Rgb(11, 19, 38);
+const PANEL: Color = Color::Rgb(19, 27, 46);
+const ACCENT: Color = Color::Rgb(6, 182, 212);
+const GOOD: Color = Color::Rgb(16, 185, 129);
+const WARN: Color = Color::Rgb(245, 158, 11);
+const CRITICAL: Color = Color::Rgb(236, 72, 153);
+const TEXT: Color = Color::Rgb(218, 226, 253);
+const MUTED: Color = Color::Rgb(188, 201, 205);
+
+/// Pick the RGB colour when the terminal supports 256 colours, otherwise the
+/// closest basic colour. No dependency on terminal interrogation.
+fn tone(rgb: Color, basic: Color) -> Color {
+    let depth = std::env::var("COLORTERM")
+        .map(|value| value.contains("truecolor") || value.contains("24bit"))
+        .unwrap_or(false);
+    let ansi = std::env::var("TERM").unwrap_or_default();
+    if depth || ansi.contains("256color") {
+        rgb
+    } else {
+        basic
+    }
+}
+
+fn accent() -> Color {
+    tone(ACCENT, Color::Cyan)
+}
+fn good() -> Color {
+    tone(GOOD, Color::Green)
+}
+fn warn() -> Color {
+    tone(WARN, Color::Yellow)
+}
+fn critical() -> Color {
+    tone(CRITICAL, Color::Magenta)
+}
+fn text() -> Color {
+    tone(TEXT, Color::White)
+}
+fn muted() -> Color {
+    tone(MUTED, Color::Gray)
+}
+fn surface() -> Color {
+    tone(SURFACE, Color::Black)
+}
+fn panel_bg() -> Color {
+    tone(PANEL, Color::DarkGray)
+}
 
 /// What the action menu is showing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,9 +97,45 @@ impl Resource {
     }
 }
 
+/// The view the dashboard is showing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Dashboard,
+    Processes,
+    Network,
+    Storage,
+    Logs,
+}
+
+impl Tab {
+    pub fn label(self) -> &'static str {
+        match self {
+            Tab::Dashboard => "Dashboard",
+            Tab::Processes => "Processes",
+            Tab::Network => "Network",
+            Tab::Storage => "Storage",
+            Tab::Logs => "Logs",
+        }
+    }
+
+    /// The tab selected by a number key, if any.
+    pub fn from_digit(digit: char) -> Option<Self> {
+        match digit {
+            '1' => Some(Tab::Dashboard),
+            '2' => Some(Tab::Processes),
+            '3' => Some(Tab::Network),
+            '4' => Some(Tab::Storage),
+            '5' => Some(Tab::Logs),
+            _ => None,
+        }
+    }
+}
+
 /// What the dashboard is showing.
 pub struct App {
     shared: Arc<Shared>,
+    /// The view currently on screen.
+    pub tab: Tab,
     pub sort: Sort,
     pub selected: usize,
     pub should_quit: bool,
@@ -69,6 +155,8 @@ pub struct App {
     pub menu: Option<Menu>,
     /// The configuration the actions follow.
     pub config: Config,
+    /// The sampling interval shown in the header.
+    pub interval_ms: u64,
     /// The number being typed in the menu.
     value: String,
 }
@@ -77,6 +165,7 @@ impl App {
     pub fn new(shared: Arc<Shared>) -> Self {
         Self {
             shared,
+            tab: Tab::Dashboard,
             sort: Sort::Cpu,
             selected: 0,
             should_quit: false,
@@ -88,6 +177,7 @@ impl App {
             detail: false,
             menu: None,
             config: Config::default(),
+            interval_ms: 1_000,
             value: String::new(),
         }
     }
@@ -353,14 +443,116 @@ impl App {
         }
         if let Some(search) = self.typing.as_deref().or(self.search.as_deref()) {
             let needle = search.to_lowercase();
-            processes.retain(|process| process.name.to_lowercase().contains(&needle));
+            processes.retain(|process| {
+                process.name.to_lowercase().contains(&needle)
+                    || process.user.to_lowercase().contains(&needle)
+                    || process.pid.to_string().contains(&needle)
+            });
         }
         crate::view::sort_processes(&mut processes, self.sort);
         processes
     }
 
     pub fn draw(&self, frame: &mut Frame) {
-        let area = frame.area();
+        let panes = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(6),
+            Constraint::Length(1),
+        ])
+        .split(frame.area());
+        self.draw_header(frame, panes[0]);
+        self.draw_tabs(frame, panes[1]);
+        match self.tab {
+            Tab::Dashboard => self.draw_dashboard(frame, panes[2]),
+            Tab::Processes => self.draw_processes_tab(frame, panes[2]),
+            Tab::Network => self.draw_network_tab(frame, panes[2]),
+            Tab::Storage => self.draw_storage_tab(frame, panes[2]),
+            Tab::Logs => self.draw_logs(frame, panes[2]),
+        }
+        self.draw_footer(frame, panes[3]);
+    }
+
+    /// The brand, live chip, uptime and refresh rate.
+    fn draw_header(&self, frame: &mut Frame, area: Rect) {
+        let system = &self.snapshot().system;
+        let uptime = crate::view::uptime(system.uptime_secs as u64);
+        let line = Line::from(vec![
+            Span::styled(
+                format!(" SYS_MON_V{} ", env!("CARGO_PKG_VERSION")),
+                Style::default().fg(accent()).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" ● LIVE_TELEMETRY ", Style::default().fg(good())),
+            Span::styled(format!(" UP: {uptime} "), Style::default().fg(muted())),
+            Span::styled(
+                format!(" REFRESH: {}ms ", self.interval_ms),
+                Style::default().fg(muted()),
+            ),
+        ]);
+        frame.render_widget(
+            Paragraph::new(line).style(Style::default().bg(surface())),
+            area,
+        );
+    }
+
+    /// The navigation row; the current tab is highlighted.
+    fn draw_tabs(&self, frame: &mut Frame, area: Rect) {
+        let mut spans = Vec::new();
+        for (index, tab) in [
+            Tab::Dashboard,
+            Tab::Processes,
+            Tab::Network,
+            Tab::Storage,
+            Tab::Logs,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if index > 0 {
+                spans.push(Span::raw(" "));
+            }
+            let style = if tab == self.tab {
+                Style::default()
+                    .fg(surface())
+                    .bg(accent())
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(muted())
+            };
+            spans.push(Span::styled(
+                format!(" {} {} ", index + 1, tab.label()),
+                style,
+            ));
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    }
+
+    /// The key hints, or the result of the last action.
+    fn draw_footer(&self, frame: &mut Frame, area: Rect) {
+        let text = if self.status.is_empty() {
+            " q: quit   t/m/i/N: sort   f: filter   /: search   ↑↓: select   enter: detail   a: actions"
+                .to_string()
+        } else {
+            format!(" {}", self.status)
+        };
+        frame.render_widget(
+            Paragraph::new(text).style(Style::default().fg(muted())),
+            area,
+        );
+    }
+
+    /// The search box, under the process table.
+    fn draw_search(&self, frame: &mut Frame, area: Rect, typing: &str) {
+        let line = Line::from(vec![
+            Span::styled(" search: ", Style::default().fg(accent())),
+            Span::raw(format!("{typing}_")),
+            Span::styled("   enter keep   esc cancel", Style::default().fg(muted())),
+        ]);
+        frame.render_widget(Paragraph::new(line), area);
+    }
+
+    /// The original dashboard, with the alert ticker beneath it.
+    fn draw_dashboard(&self, frame: &mut Frame, area: Rect) {
         let sample = &self.snapshot().system;
         let top_height = cpu_height(sample).max(11);
         let mut constraints = vec![
@@ -372,7 +564,6 @@ impl App {
         if self.typing.is_some() {
             constraints.push(Constraint::Length(1));
         }
-        constraints.push(Constraint::Length(1));
         let panes = Layout::vertical(constraints).split(area);
         let top = Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)])
             .split(panes[0]);
@@ -383,41 +574,15 @@ impl App {
         self.draw_disk(frame, panes[1]);
         self.draw_alerts(frame, panes[2]);
         self.draw_processes(frame, panes[3]);
-        let footer = panes[panes.len() - 1];
         if let Some(typing) = &self.typing {
-            self.draw_search(frame, panes[panes.len() - 2], typing);
+            self.draw_search(frame, panes[panes.len() - 1], typing);
         }
-        self.draw_footer(frame, footer);
-    }
-
-    /// The key hints, or the result of the last action.
-    fn draw_footer(&self, frame: &mut Frame, area: Rect) {
-        let text = if self.status.is_empty() {
-            " q quit   t/m/i/N sort   f filter   / search   [ ] network   ↑↓ select   enter detail   a actions"
-                .to_string()
-        } else {
-            format!(" {}", self.status)
-        };
-        frame.render_widget(Paragraph::new(text), area);
-    }
-
-    /// The search box, under the process table.
-    fn draw_search(&self, frame: &mut Frame, area: Rect, typing: &str) {
-        let line = Line::from(vec![
-            Span::styled(" search: ", Style::default().fg(Color::Cyan)),
-            Span::raw(format!("{typing}_")),
-            Span::styled(
-                "   enter keep   esc cancel",
-                Style::default().fg(Color::DarkGray),
-            ),
-        ]);
-        frame.render_widget(Paragraph::new(line), area);
     }
 
     /// The recent alerts, with their severity. Each alert shows for 30 seconds
     /// from when it was raised, then goes away on its own.
     fn draw_alerts(&self, frame: &mut Frame, area: Rect) {
-        let block = panel("Alerts");
+        let block = panel("TELEMETRY_TICKER");
         let state = self.snapshot();
         let exits = &state.exits;
         let now = crate::collect::now_millis();
@@ -437,9 +602,9 @@ impl App {
             .take(2)
             .map(|alert| {
                 let colour = match alert.severity {
-                    crate::core::Severity::Info => Color::Blue,
-                    crate::core::Severity::Warning => Color::Yellow,
-                    crate::core::Severity::Critical => Color::Red,
+                    crate::core::Severity::Info => accent(),
+                    crate::core::Severity::Warning => warn(),
+                    crate::core::Severity::Critical => critical(),
                 };
                 Line::from(vec![
                     Span::styled(
@@ -452,13 +617,13 @@ impl App {
             .collect();
         for exit in exits.iter().rev().take(1) {
             lines.push(Line::from(vec![
-                Span::styled("[EXIT] ", Style::default().fg(Color::Magenta)),
+                Span::styled("[EXIT] ", Style::default().fg(critical())),
                 Span::raw(crate::view::exit_line(exit)),
             ]));
         }
         for loop_ in loops.iter().rev().take(1) {
             lines.push(Line::from(vec![
-                Span::styled("[RESTART] ", Style::default().fg(Color::Red)),
+                Span::styled("[RESTART] ", Style::default().fg(critical())),
                 Span::raw(crate::view::restart_loop_line(loop_)),
             ]));
         }
@@ -553,7 +718,10 @@ impl App {
                 cores.len() - chunks * per_line
             )));
         }
-        frame.render_widget(Paragraph::new(lines).block(panel("CPU")), area);
+        frame.render_widget(
+            Paragraph::new(lines).block(panel("CPU TELEMETRY & CORES")),
+            area,
+        );
     }
 
     fn draw_memory(&self, frame: &mut Frame, area: Rect) {
@@ -567,7 +735,7 @@ impl App {
         };
         let mut meter = vec![Span::styled(
             format!("{:<width$}", "Used"),
-            Style::default().fg(Color::Cyan),
+            Style::default().fg(accent()),
         )];
         meter.extend(meter_spans(percent, 12));
         meter.push(Span::raw(format!(
@@ -604,7 +772,7 @@ impl App {
                 width,
             ),
         ];
-        frame.render_widget(Paragraph::new(lines).block(panel("Memory")), area);
+        frame.render_widget(Paragraph::new(lines).block(panel("MEMORY & I/O")), area);
     }
 
     fn draw_disk(&self, frame: &mut Frame, area: Rect) {
@@ -638,7 +806,7 @@ impl App {
                 .join("  ");
             lines.push(summary_line("Mounts", &filesystems, width));
         }
-        frame.render_widget(Paragraph::new(lines).block(panel("Disk")), area);
+        frame.render_widget(Paragraph::new(lines).block(panel("STORAGE")), area);
     }
 
     fn draw_network(&self, frame: &mut Frame, area: Rect) {
@@ -674,6 +842,206 @@ impl App {
         );
     }
 
+    /// The full-height process table with its search and filter controls.
+    fn draw_processes_tab(&self, frame: &mut Frame, area: Rect) {
+        let mut constraints = vec![Constraint::Length(1), Constraint::Min(6)];
+        if self.typing.is_some() {
+            constraints.push(Constraint::Length(1));
+        }
+        let panes = Layout::vertical(constraints).split(area);
+        let chip = |label: &'static str, active: bool| {
+            let style = if active {
+                Style::default().fg(surface()).bg(accent())
+            } else {
+                Style::default().fg(muted())
+            };
+            Span::styled(format!(" {label} "), style)
+        };
+        let controls = Line::from(vec![
+            Span::styled(
+                " search: process name, pid, or user… ",
+                Style::default().fg(muted()),
+            ),
+            chip("Cpu", self.filter == Some(Resource::Cpu)),
+            chip("Memory", self.filter == Some(Resource::Memory)),
+            chip("None", self.filter.is_none()),
+            Span::styled("  ⚡ Actions [a] ", Style::default().fg(critical())),
+        ]);
+        frame.render_widget(Paragraph::new(controls), panes[0]);
+        self.draw_processes(frame, panes[1]);
+        if let Some(typing) = &self.typing {
+            self.draw_search(frame, panes[2], typing);
+        }
+    }
+
+    /// Every network interface and its traffic counters.
+    fn draw_network_tab(&self, frame: &mut Frame, area: Rect) {
+        let sample = &self.snapshot().system;
+        let header = Row::new(vec![
+            Cell::from("IFACE"),
+            Cell::from("RX/s"),
+            Cell::from("TX/s"),
+            Cell::from("PKTS RX"),
+            Cell::from("PKTS TX"),
+            Cell::from("ERRORS"),
+            Cell::from("DROPS"),
+        ]);
+        let rows = sample.network.interfaces.iter().map(|interface| {
+            Row::new(vec![
+                Cell::from(interface.name.clone()),
+                Cell::from(bytes_to_human(interface.rx_bytes_per_sec)),
+                Cell::from(bytes_to_human(interface.tx_bytes_per_sec)),
+                Cell::from(interface.rx_packets_per_sec.to_string()),
+                Cell::from(interface.tx_packets_per_sec.to_string()),
+                Cell::from(interface.errors_total.to_string()),
+                Cell::from(interface.drops_total.to_string()),
+            ])
+        });
+        let title = format!(
+            "NETWORK · RX {} TX {}",
+            bytes_to_human(sample.network.rx_bytes_per_sec),
+            bytes_to_human(sample.network.tx_bytes_per_sec)
+        );
+        let table = Table::new(
+            rows,
+            [
+                Constraint::Min(10),
+                Constraint::Length(10),
+                Constraint::Length(10),
+                Constraint::Length(9),
+                Constraint::Length(9),
+                Constraint::Length(8),
+                Constraint::Length(8),
+            ],
+        )
+        .header(header)
+        .block(panel(&title));
+        frame.render_widget(table, area);
+    }
+
+    /// Mounted filesystems and block devices.
+    fn draw_storage_tab(&self, frame: &mut Frame, area: Rect) {
+        let sample = &self.snapshot().system;
+        let chunks =
+            Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)]).split(area);
+        let mounts = Table::new(
+            sample.disk.filesystems.iter().map(|filesystem| {
+                let percent = if filesystem.total_bytes == 0 {
+                    0.0
+                } else {
+                    filesystem.used_bytes as f64 / filesystem.total_bytes as f64 * 100.0
+                };
+                Row::new(vec![
+                    Cell::from(filesystem.mount_point.clone()),
+                    Cell::from(format!("{percent:.1}%")),
+                    Cell::from(bytes_to_human(filesystem.used_bytes)),
+                    Cell::from(bytes_to_human(filesystem.total_bytes)),
+                    Cell::from(bytes_to_human(filesystem.available_bytes)),
+                ])
+            }),
+            [
+                Constraint::Min(12),
+                Constraint::Length(8),
+                Constraint::Length(10),
+                Constraint::Length(10),
+                Constraint::Length(10),
+            ],
+        )
+        .header(Row::new(vec![
+            Cell::from("MOUNT"),
+            Cell::from("USED%"),
+            Cell::from("USED"),
+            Cell::from("TOTAL"),
+            Cell::from("FREE"),
+        ]))
+        .block(panel("FILESYSTEMS"));
+        frame.render_widget(mounts, chunks[0]);
+
+        let devices = Table::new(
+            sample.disk.devices.iter().map(|device| {
+                Row::new(vec![
+                    Cell::from(device.device.clone()),
+                    Cell::from(bytes_to_human(device.read_bytes_per_sec)),
+                    Cell::from(bytes_to_human(device.write_bytes_per_sec)),
+                    Cell::from(device.read_ops_per_sec.to_string()),
+                    Cell::from(device.write_ops_per_sec.to_string()),
+                    Cell::from(
+                        device
+                            .latency_ms
+                            .map(|value| format!("{value:.1} ms"))
+                            .unwrap_or_else(|| "n/a".to_string()),
+                    ),
+                ])
+            }),
+            [
+                Constraint::Min(10),
+                Constraint::Length(10),
+                Constraint::Length(10),
+                Constraint::Length(9),
+                Constraint::Length(9),
+                Constraint::Length(10),
+            ],
+        )
+        .header(Row::new(vec![
+            Cell::from("DEVICE"),
+            Cell::from("READ/s"),
+            Cell::from("WRITE/s"),
+            Cell::from("READS"),
+            Cell::from("WRITES"),
+            Cell::from("LATENCY"),
+        ]))
+        .block(panel("BLOCK DEVICES"));
+        frame.render_widget(devices, chunks[1]);
+    }
+
+    /// The action log written by the CLI, daemon and this dashboard.
+    fn draw_logs(&self, frame: &mut Frame, area: Rect) {
+        let records = self
+            .config
+            .actions
+            .log_path()
+            .map(|path| crate::action::read_records(&path))
+            .unwrap_or_default();
+        if records.is_empty() {
+            frame.render_widget(
+                Paragraph::new("no actions logged").block(panel("ACTION LOG")),
+                area,
+            );
+            return;
+        }
+        let rows = records.iter().rev().map(|record| {
+            Row::new(vec![
+                Cell::from(crate::view::clock(record.timestamp / 1_000)),
+                Cell::from(record.action.clone()),
+                Cell::from(record.pid.to_string()),
+                Cell::from(record.process_name.clone()),
+                Cell::from(record.reason.clone()),
+                Cell::from(record.result.clone()),
+            ])
+        });
+        let table = Table::new(
+            rows,
+            [
+                Constraint::Length(12),
+                Constraint::Length(10),
+                Constraint::Length(8),
+                Constraint::Length(16),
+                Constraint::Min(16),
+                Constraint::Min(20),
+            ],
+        )
+        .header(Row::new(vec![
+            Cell::from("TIME"),
+            Cell::from("ACTION"),
+            Cell::from("PID"),
+            Cell::from("NAME"),
+            Cell::from("REASON"),
+            Cell::from("RESULT"),
+        ]))
+        .block(panel("ACTION LOG"));
+        frame.render_widget(table, area);
+    }
+
     fn draw_processes(&self, frame: &mut Frame, area: Rect) {
         let (table_area, side_area) = if self.detail || self.menu.is_some() {
             let halves =
@@ -690,6 +1058,7 @@ impl App {
             Cell::from("CPU%"),
             Cell::from("MEM%"),
             Cell::from("NAME"),
+            Cell::from("STATE"),
         ]);
         let rows: Vec<Row> = processes
             .iter()
@@ -703,6 +1072,7 @@ impl App {
                         process,
                         &self.config.critical_processes.names,
                     )),
+                    Cell::from(crate::collect::process::state_letter(process.state).to_string()),
                 ])
             })
             .collect();
@@ -715,10 +1085,15 @@ impl App {
                 Constraint::Length(7),
                 Constraint::Length(7),
                 Constraint::Min(10),
+                Constraint::Length(6),
             ],
         )
         .header(header)
-        .row_highlight_style(Style::default().fg(Color::Yellow))
+        .row_highlight_style(
+            Style::default()
+                .fg(accent())
+                .add_modifier(Modifier::REVERSED),
+        )
         .block(panel(&title));
         // The table scrolls itself to keep the selected row on screen.
         let selected = (self.selected < processes.len()).then_some(self.selected);
@@ -794,9 +1169,11 @@ fn panel(title: &str) -> Block<'static> {
     Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(accent()))
+        .style(Style::default().bg(panel_bg()).fg(text()))
         .title(Span::styled(
             format!(" {title} "),
-            Style::default().fg(Color::Cyan),
+            Style::default().fg(accent()).add_modifier(Modifier::BOLD),
         ))
 }
 
@@ -812,15 +1189,15 @@ fn cores_per_line(cores: usize) -> usize {
     if cores > MAX_CORE_ROWS { 3 } else { 1 }
 }
 
-/// A small bar, green when idle and red when busy.
+/// A small bar: emerald when nominal, amber when elevated, magenta at critical.
 fn meter_spans(percent: f64, width: usize) -> Vec<Span<'static>> {
     let filled = ((percent.clamp(0.0, 100.0) / 100.0) * width as f64).round() as usize;
     let colour = match percent {
-        percent if percent >= 80.0 => Color::Red,
-        percent if percent >= 50.0 => Color::Yellow,
-        _ => Color::Green,
+        percent if percent >= 90.0 => critical(),
+        percent if percent >= 70.0 => warn(),
+        _ => good(),
     };
-    let frame = Style::default().fg(Color::DarkGray);
+    let frame = Style::default().fg(muted());
     vec![
         Span::styled("[", frame),
         Span::styled("█".repeat(filled), Style::default().fg(colour)),
@@ -879,7 +1256,7 @@ fn label_width<'a>(labels: impl IntoIterator<Item = &'a str>) -> usize {
 fn summary_line(label: &str, value: &str, width: usize) -> Line<'static> {
     let width = width.max(label.chars().count() + 1);
     Line::from(vec![
-        Span::styled(format!("{label:<width$}"), Style::default().fg(Color::Cyan)),
+        Span::styled(format!("{label:<width$}"), Style::default().fg(accent())),
         Span::raw(value.to_string()),
     ])
 }
@@ -1070,7 +1447,7 @@ mod tests {
 
         let text = render(&app, 120, 40);
 
-        assert!(text.contains("Alerts"), "{text}");
+        assert!(text.contains("TELEMETRY_TICKER"), "{text}");
         assert!(text.contains("CRITICAL"), "{text}");
         assert!(text.contains("CPU has been busy"), "{text}");
     }
@@ -1263,13 +1640,108 @@ mod tests {
     }
 
     #[test]
+    fn the_network_tab_shows_every_interface_counter() {
+        let sample = SystemSample {
+            network: crate::core::metrics::NetworkSample {
+                interfaces: vec![crate::core::metrics::InterfaceSample {
+                    name: "eth7".into(),
+                    rx_bytes_per_sec: 1024,
+                    tx_bytes_per_sec: 512,
+                    rx_packets_per_sec: 9,
+                    tx_packets_per_sec: 4,
+                    errors_total: 2,
+                    drops_total: 1,
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut app = App::with_system(sample);
+        app.tab = Tab::Network;
+
+        let text = render(&app, 120, 30);
+
+        for column in [
+            "IFACE", "RX/s", "TX/s", "PKTS RX", "PKTS TX", "ERRORS", "DROPS",
+        ] {
+            assert!(text.contains(column), "no {column} column:\n{text}");
+        }
+        assert!(text.contains("eth7"), "{text}");
+    }
+
+    #[test]
+    fn the_storage_tab_shows_mounts_and_devices() {
+        let sample = SystemSample {
+            disk: crate::core::metrics::DiskSample {
+                devices: vec![crate::core::metrics::DiskDeviceSample {
+                    device: "sda9".into(),
+                    ..Default::default()
+                }],
+                filesystems: vec![crate::core::metrics::FilesystemSample {
+                    mount_point: "/data".into(),
+                    used_bytes: 50,
+                    total_bytes: 100,
+                    available_bytes: 50,
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut app = App::with_system(sample);
+        app.tab = Tab::Storage;
+
+        let text = render(&app, 120, 30);
+
+        assert!(text.contains("FILESYSTEMS"), "{text}");
+        assert!(text.contains("BLOCK DEVICES"), "{text}");
+        assert!(text.contains("/data"), "{text}");
+        assert!(text.contains("50.0%"), "{text}");
+        assert!(text.contains("sda9"), "{text}");
+    }
+
+    #[test]
+    fn the_logs_tab_reads_the_action_log() {
+        let dir = std::env::temp_dir().join(format!("sentinel-tui-logs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("actions.jsonl");
+        std::fs::write(
+            &log,
+            "{\"timestamp\":0,\"action\":\"kill\",\"pid\":42,\"process_name\":\"backup\",\"reason\":\"tui\",\"user_requested\":true,\"result\":\"dry run\"}\n",
+        )
+        .unwrap();
+        let config = Config {
+            actions: crate::config::Actions {
+                log_file: Some(log),
+                confirm: false,
+            },
+            ..Default::default()
+        };
+        let mut app = app().with_config(config);
+        app.tab = Tab::Logs;
+
+        let text = render(&app, 120, 30);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(text.contains("ACTION LOG"), "{text}");
+        assert!(text.contains("backup"), "{text}");
+        assert!(text.contains("dry run"), "{text}");
+    }
+
+    #[test]
     fn both_panes_are_on_screen() {
         let text = render(&app(), 100, 30);
 
-        for title in ["CPU", "Memory", "Disk", "Network", "Alerts", "Processes"] {
+        for title in [
+            "CPU TELEMETRY & CORES",
+            "MEMORY & I/O",
+            "STORAGE",
+            "Network",
+            "TELEMETRY_TICKER",
+            "Processes",
+        ] {
             assert!(text.contains(title), "no {title} box:\n{text}");
         }
         assert!(text.contains("PID"), "{text}");
-        assert!(text.contains("q quit"), "{text}");
+        assert!(text.contains("q: quit"), "{text}");
     }
 }
