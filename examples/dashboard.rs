@@ -36,6 +36,7 @@ fn main() {
 fn system() -> SystemSample {
     SystemSample {
         timestamp: 0,
+        uptime_secs: 86_400.0,
         cpu: CpuSample {
             total_percent: 18.4,
             per_core_percent: vec![12.0, 31.5, 9.4, 22.7],

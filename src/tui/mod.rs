@@ -36,6 +36,7 @@ pub fn run(config: Config) -> Result<(), String> {
     let mut terminal = setup()?;
     let guard = TerminalGuard;
     let mut app = App::new(state);
+    app.interval_ms = config.general.interval.as_millis() as u64;
     app.config = config;
     let result = event_loop(&mut terminal, app);
     drop(guard);
@@ -124,6 +125,11 @@ pub fn on_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('s') => app.choose(PolicyAction::Suspend),
         KeyCode::Char('r') => app.choose(PolicyAction::Resume),
         KeyCode::Char('n') => app.choose(PolicyAction::Renice),
+        KeyCode::Char(digit) => {
+            if let Some(tab) = app::Tab::from_digit(digit) {
+                app.tab = tab;
+            }
+        }
         _ => {}
     }
 }
@@ -209,6 +215,21 @@ mod tests {
 
     fn enter(app: &mut App) {
         on_key(app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn the_number_keys_switch_tabs() {
+        let mut app = app();
+        for (digit, tab) in [
+            ('1', app::Tab::Dashboard),
+            ('2', app::Tab::Processes),
+            ('3', app::Tab::Network),
+            ('4', app::Tab::Storage),
+            ('5', app::Tab::Logs),
+        ] {
+            press(&mut app, digit);
+            assert_eq!(app.tab, tab, "key {digit} did not select {tab:?}");
+        }
     }
 
     #[test]

@@ -111,10 +111,11 @@ pub enum Command {
     /// Starts the full-screen dashboard: live CPU, memory, network and disk
     /// panels, recent alerts and a process list.
     ///
-    /// Keys: `q` quits, `t`/`m`/`i`/`N` change the process sort, `f` filters,
-    /// `/` searches, the arrow keys move the selection, `enter` opens process
-    /// detail and `a` opens the action menu. The footer always shows the same
-    /// hints.
+    /// Keys: `1`–`5` switch between the dashboard, processes, network, storage
+    /// and action log views. `q` quits, `t`/`m`/`i`/`N` change the process sort,
+    /// `f` filters, `/` searches, the arrow keys move the selection, `enter`
+    /// opens process detail and `a` opens the action menu. The footer always
+    /// shows the same hints.
     ///
     /// The dashboard needs a real terminal; it exits when you quit.
     #[command(after_long_help = "Example:

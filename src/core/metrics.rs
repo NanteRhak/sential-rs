@@ -5,6 +5,8 @@ use serde::Serialize;
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct SystemSample {
     pub timestamp: u64,
+    /// Seconds since boot, read from `/proc/uptime`.
+    pub uptime_secs: f64,
     pub cpu: CpuSample,
     pub memory: MemorySample,
     pub disk: DiskSample,

@@ -310,6 +310,7 @@ pub fn sample_between(current: &RawSnapshot, previous: Option<&RawSnapshot>) -> 
 fn zero_sample(current: &RawSnapshot, timestamp: u64) -> SystemSample {
     SystemSample {
         timestamp,
+        uptime_secs: current.uptime_secs,
         cpu: crate::core::metrics::CpuSample {
             per_core_percent: vec![0.0; current.cpu.per_core.len()],
             load_avg_1: current.load_avg.0,
